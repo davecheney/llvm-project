@@ -4,9 +4,20 @@
 define zeroext i8 @umul_i8(i8 signext %a, i8 signext %b) nounwind ssp {
 ; CHECK-LABEL: umul_i8:
 ; CHECK:       ; %bb.0: ; %entry
+; CHECK-NEXT:    clr.w %d0
 ; CHECK-NEXT:    move.b (7,%sp), %d0
+; CHECK-NEXT:    clr.w %d1
 ; CHECK-NEXT:    move.b (11,%sp), %d1
 ; CHECK-NEXT:    muls %d1, %d0
+; CHECK-NEXT:    move.w %d0, %d1
+; CHECK-NEXT:    lsr.w #8, %d1
+; CHECK-NEXT:    cmpi.b #0, %d1
+; CHECK-NEXT:    sne %d1
+; CHECK-NEXT:    cmpi.b #0, %d1
+; CHECK-NEXT:    beq .LBB0_2
+; CHECK-NEXT:  ; %bb.1:
+; CHECK-NEXT:    moveq #42, %d0
+; CHECK-NEXT:  .LBB0_2: ; %entry
 ; CHECK-NEXT:    and.l #255, %d0
 ; CHECK-NEXT:    rts
 entry:
@@ -20,7 +31,21 @@ entry:
 define zeroext i8 @umul_i8_no_ovf(i8 signext %a, i8 signext %b) nounwind ssp {
 ; CHECK-LABEL: umul_i8_no_ovf:
 ; CHECK:       ; %bb.0: ; %entry
+; CHECK-NEXT:    clr.w %d0
+; CHECK-NEXT:    move.b (7,%sp), %d0
+; CHECK-NEXT:    clr.w %d1
+; CHECK-NEXT:    move.b (11,%sp), %d1
+; CHECK-NEXT:    muls %d1, %d0
+; CHECK-NEXT:    move.w %d0, %d1
+; CHECK-NEXT:    lsr.w #8, %d1
+; CHECK-NEXT:    cmpi.b #0, %d1
+; CHECK-NEXT:    sne %d1
+; CHECK-NEXT:    cmpi.b #0, %d1
+; CHECK-NEXT:    bne .LBB1_2
+; CHECK-NEXT:  ; %bb.1: ; %entry
 ; CHECK-NEXT:    moveq #42, %d0
+; CHECK-NEXT:  .LBB1_2: ; %entry
+; CHECK-NEXT:    and.l #255, %d0
 ; CHECK-NEXT:    rts
 entry:
   %umul = tail call { i8, i1 } @llvm.umul.with.overflow.i8(i8 %a, i8 %b)
@@ -30,17 +55,64 @@ entry:
   ret i8 %X
 }
 
+define zeroext i8 @umul_i8_br(i8 %a, i8 %b) nounwind {
+; CHECK-LABEL: umul_i8_br:
+; CHECK:       ; %bb.0: ; %entry
+; CHECK-NEXT:    clr.w %d0
+; CHECK-NEXT:    move.b (7,%sp), %d0
+; CHECK-NEXT:    clr.w %d1
+; CHECK-NEXT:    move.b (11,%sp), %d1
+; CHECK-NEXT:    muls %d1, %d0
+; CHECK-NEXT:    lsr.w #8, %d0
+; CHECK-NEXT:    cmpi.b #0, %d0
+; CHECK-NEXT:    sne %d0
+; CHECK-NEXT:    and.b #1, %d0
+; CHECK-NEXT:    cmpi.b #0, %d0
+; CHECK-NEXT:    beq .LBB2_2
+; CHECK-NEXT:  ; %bb.1: ; %overflow
+; CHECK-NEXT:    moveq #1, %d0
+; CHECK-NEXT:    rts
+; CHECK-NEXT:  .LBB2_2: ; %normal
+; CHECK-NEXT:    moveq #0, %d0
+; CHECK-NEXT:    rts
+entry:
+  %umul = tail call { i8, i1 } @llvm.umul.with.overflow.i8(i8 %a, i8 %b)
+  %cmp = extractvalue { i8, i1 } %umul, 1
+  br i1 %cmp, label %overflow, label %normal
+
+overflow:
+  ret i8 1
+
+normal:
+  ret i8 0
+}
+
 declare { i8, i1 } @llvm.umul.with.overflow.i8(i8, i8) nounwind readnone
 
 define zeroext i16 @umul_i16(i16 signext %a, i16 signext %b) nounwind ssp {
 ; CHECK-LABEL: umul_i16:
 ; CHECK:       ; %bb.0: ; %entry
-; CHECK-NEXT:    move.w (6,%sp), %d0
-; CHECK-NEXT:    move.w (10,%sp), %d1
-; CHECK-NEXT:    muls %d1, %d0
+; CHECK-NEXT:    suba.l #4, %sp
+; CHECK-NEXT:    movem.l %d2, (0,%sp) ; 8-byte Folded Spill
+; CHECK-NEXT:    move.w (10,%sp), %d0
+; CHECK-NEXT:    move.w %d0, %d1
+; CHECK-NEXT:    move.w (14,%sp), %d2
+; CHECK-NEXT:    move.l %d1, %d0
+; CHECK-NEXT:    muls %d2, %d0
+; CHECK-NEXT:    mulu %d2, %d1
+; CHECK-NEXT:    swap %d1
+; CHECK-NEXT:    cmpi.w #0, %d1
+; CHECK-NEXT:    sne %d1
+; CHECK-NEXT:    cmpi.b #0, %d1
+; CHECK-NEXT:    beq .LBB3_2
+; CHECK-NEXT:  ; %bb.1:
+; CHECK-NEXT:    moveq #42, %d0
+; CHECK-NEXT:  .LBB3_2: ; %entry
 ; CHECK-NEXT:    swap %d0
 ; CHECK-NEXT:    clr.w %d0
 ; CHECK-NEXT:    swap %d0
+; CHECK-NEXT:    movem.l (0,%sp), %d2 ; 8-byte Folded Reload
+; CHECK-NEXT:    adda.l #4, %sp
 ; CHECK-NEXT:    rts
 entry:
   %umul = tail call { i16, i1 } @llvm.umul.with.overflow.i16(i16 %a, i16 %b)
@@ -48,6 +120,36 @@ entry:
   %umul.result = extractvalue { i16, i1 } %umul, 0
   %X = select i1 %cmp, i16 42, i16 %umul.result
   ret i16 %X
+}
+
+define zeroext i8 @umul_i16_br(i16 %a, i16 %b) nounwind {
+; CHECK-LABEL: umul_i16_br:
+; CHECK:       ; %bb.0: ; %entry
+; CHECK-NEXT:    move.w (6,%sp), %d0
+; CHECK-NEXT:    move.w (10,%sp), %d1
+; CHECK-NEXT:    mulu %d1, %d0
+; CHECK-NEXT:    swap %d0
+; CHECK-NEXT:    cmpi.w #0, %d0
+; CHECK-NEXT:    sne %d0
+; CHECK-NEXT:    and.b #1, %d0
+; CHECK-NEXT:    cmpi.b #0, %d0
+; CHECK-NEXT:    beq .LBB4_2
+; CHECK-NEXT:  ; %bb.1: ; %overflow
+; CHECK-NEXT:    moveq #1, %d0
+; CHECK-NEXT:    rts
+; CHECK-NEXT:  .LBB4_2: ; %normal
+; CHECK-NEXT:    moveq #0, %d0
+; CHECK-NEXT:    rts
+entry:
+  %umul = tail call { i16, i1 } @llvm.umul.with.overflow.i16(i16 %a, i16 %b)
+  %cmp = extractvalue { i16, i1 } %umul, 1
+  br i1 %cmp, label %overflow, label %normal
+
+overflow:
+  ret i8 1
+
+normal:
+  ret i8 0
 }
 
 declare { i16, i1 } @llvm.umul.with.overflow.i16(i16, i16) nounwind readnone

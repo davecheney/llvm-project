@@ -112,8 +112,9 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
   }
 
   for (auto OP : {ISD::SMULO, ISD::UMULO}) {
-    setOperationAction(OP, MVT::i8, Custom);
-    setOperationAction(OP, MVT::i16, Custom);
+    // MULS.W and MULU.W have a 32-bit product and always clear the V flag.
+    setOperationAction(OP, MVT::i8, Expand);
+    setOperationAction(OP, MVT::i16, Expand);
     setOperationAction(OP, MVT::i32, Custom);
   }
 
@@ -1555,15 +1556,17 @@ static SDValue getSETCC(M68k::CondCode Cond, SDValue CCR, const SDLoc &dl,
                      DAG.getConstant(Cond, dl, MVT::i8), CCR);
 }
 
-static bool isOverflowArithmetic(unsigned Opcode) {
-  switch (Opcode) {
+/// Return true if Op is overflow arithmetic that lowerOverflowArithmetic can
+/// lower for this subtarget.
+static bool isOverflowArithmetic(SDValue Op, const TargetLowering &TLI) {
+  switch (Op.getOpcode()) {
   case ISD::UADDO:
   case ISD::SADDO:
   case ISD::USUBO:
   case ISD::SSUBO:
   case ISD::UMULO:
   case ISD::SMULO:
-    return true;
+    return TLI.isOperationCustom(Op.getOpcode(), Op->getValueType(0));
   default:
     return false;
   }
@@ -1578,21 +1581,6 @@ static void lowerOverflowArithmetic(SDValue Op, SelectionDAG &DAG,
   SDValue RHS = N->getOperand(1);
   SDLoc DL(Op);
 
-  unsigned TruncOp = 0;
-  auto PromoteMULO = [&](unsigned ExtOp) {
-    // We don't have 8-bit multiplications, so promote i8 version of U/SMULO
-    // to i16.
-    // Ideally this should be done by legalizer but sadly there is no promotion
-    // rule for U/SMULO at this moment.
-    if (VT == MVT::i8) {
-      LHS = DAG.getNode(ExtOp, DL, MVT::i16, LHS);
-      RHS = DAG.getNode(ExtOp, DL, MVT::i16, RHS);
-      VT = MVT::i16;
-      TruncOp = ISD::TRUNCATE;
-    }
-  };
-
-  bool NoOverflow = false;
   unsigned BaseOp = 0;
   switch (Op.getOpcode()) {
   default:
@@ -1614,36 +1602,20 @@ static void lowerOverflowArithmetic(SDValue Op, SelectionDAG &DAG,
     CC = M68k::COND_CS;
     break;
   case ISD::UMULO:
-    PromoteMULO(ISD::ZERO_EXTEND);
-    NoOverflow = VT != MVT::i32;
-    BaseOp = NoOverflow ? (unsigned)ISD::MUL : (unsigned)M68kISD::UMUL;
+    BaseOp = M68kISD::UMUL;
     CC = M68k::COND_VS;
     break;
   case ISD::SMULO:
-    PromoteMULO(ISD::SIGN_EXTEND);
-    NoOverflow = VT != MVT::i32;
-    BaseOp = NoOverflow ? (unsigned)ISD::MUL : (unsigned)M68kISD::SMUL;
+    BaseOp = M68kISD::SMUL;
     CC = M68k::COND_VS;
     break;
   }
 
-  SDVTList VTs;
-  if (NoOverflow)
-    VTs = DAG.getVTList(VT);
-  else
-    // Also sets CCR.
-    VTs = DAG.getVTList(VT, MVT::i8);
-
+  // Also sets CCR.
+  SDVTList VTs = DAG.getVTList(VT, MVT::i8);
   SDValue Arith = DAG.getNode(BaseOp, DL, VTs, LHS, RHS);
   Result = Arith.getValue(0);
-  if (TruncOp)
-    // Right now the only place to truncate is from i16 to i8.
-    Result = DAG.getNode(TruncOp, DL, MVT::i8, Arith);
-
-  if (NoOverflow)
-    CCR = DAG.getConstant(0, DL, N->getValueType(1));
-  else
-    CCR = Arith.getValue(1);
+  CCR = Arith.getValue(1);
 }
 
 SDValue M68kTargetLowering::LowerXALUO(SDValue Op, SelectionDAG &DAG) const {
@@ -1656,16 +1628,9 @@ SDValue M68kTargetLowering::LowerXALUO(SDValue Op, SelectionDAG &DAG) const {
   M68k::CondCode CC;
   lowerOverflowArithmetic(Op, DAG, Result, CCR, CC);
 
-  SDValue Overflow;
-  if (isa<ConstantSDNode>(CCR)) {
-    // It's likely a result of operations that will not overflow
-    // hence no setcc is needed.
-    Overflow = CCR;
-  } else {
-    // Generate a M68kISD::SETCC.
-    Overflow = DAG.getNode(M68kISD::SETCC, DL, N->getValueType(1),
-                           DAG.getConstant(CC, DL, MVT::i8), CCR);
-  }
+  // Generate a M68kISD::SETCC.
+  SDValue Overflow = DAG.getNode(M68kISD::SETCC, DL, N->getValueType(1),
+                                 DAG.getConstant(CC, DL, MVT::i8), CCR);
 
   return DAG.getNode(ISD::MERGE_VALUES, DL, N->getVTList(), Result, Overflow);
 }
@@ -2257,8 +2222,7 @@ SDValue M68kTargetLowering::LowerSELECT(SDValue Op, SelectionDAG &DAG) const {
 
   // If condition flag is set by a M68kISD::CMP, then use it as the condition
   // setting operand in place of the M68kISD::SETCC.
-  unsigned CondOpcode = Cond.getOpcode();
-  if (CondOpcode == M68kISD::SETCC) {
+  if (Cond.getOpcode() == M68kISD::SETCC) {
     CC = Cond.getOperand(0);
 
     SDValue Cmp = Cond.getOperand(1);
@@ -2270,7 +2234,7 @@ SDValue M68kTargetLowering::LowerSELECT(SDValue Op, SelectionDAG &DAG) const {
       Cond = Cmp;
       addTest = false;
     }
-  } else if (isOverflowArithmetic(CondOpcode)) {
+  } else if (isOverflowArithmetic(Cond, *this)) {
     // Result is unused here.
     SDValue Result;
     M68k::CondCode CCode;
@@ -2384,8 +2348,7 @@ SDValue M68kTargetLowering::LowerBRCOND(SDValue Op, SelectionDAG &DAG) const {
 
   // If condition flag is set by a M68kISD::CMP, then use it as the condition
   // setting operand in place of the M68kISD::SETCC.
-  unsigned CondOpcode = Cond.getOpcode();
-  if (CondOpcode == M68kISD::SETCC) {
+  if (Cond.getOpcode() == M68kISD::SETCC) {
     CC = Cond.getOperand(0);
 
     SDValue Cmp = Cond.getOperand(1);
@@ -2408,8 +2371,7 @@ SDValue M68kTargetLowering::LowerBRCOND(SDValue Op, SelectionDAG &DAG) const {
       }
     }
   }
-  CondOpcode = Cond.getOpcode();
-  if (isOverflowArithmetic(CondOpcode)) {
+  if (isOverflowArithmetic(Cond, *this)) {
     SDValue Result;
     M68k::CondCode CCode;
     lowerOverflowArithmetic(Cond, DAG, Result, Cond, CCode);
